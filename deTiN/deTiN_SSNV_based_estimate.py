@@ -85,40 +85,56 @@ class model:
         # likelihood
         self.TiN_likelihood = np.zeros([resolution, 1])
 
-    def generate_conditional_ps(self):
+    def generate_conditional_ps(self, batch_size=50000):
         # p(TiN|Somatic) and p(TiN|Germline)
-        t_het_direction = np.ones([self.number_of_sites, len(self.af)])
-        t_het_direction[:, 0:np.int(np.round(np.true_divide(len(self.af), 2)))] = -1
-        self.afexp = np.repeat(np.expand_dims(self.af, 1), self.number_of_sites, axis=1).T
-        t_af_w = beta._cdf(self.afexp, np.expand_dims(self.t_alt_count + 1, 1),
-                           np.expand_dims(self.t_ref_count + 1, 1)) - beta._cdf(self.afexp - 0.005,
-                                                                                np.expand_dims(self.t_alt_count + 1, 1),
-                                                                                np.expand_dims(self.t_ref_count + 1, 1))
+        # Processed in batches over sites to avoid allocating [n_sites x 200] temporaries all at once.
+        # With WGS-scale inputs (~millions of sites) each such matrix is several GB; batching caps peak
+        # temporary memory at O(batch_size x 200) while the stored p_TiN_given_S/het matrices are
+        # written incrementally.
+        half_af = np.int(np.round(np.true_divide(len(self.af), 2)))
+        # t_het_direction is identical for every site; use a 1-D vector and rely on broadcasting.
+        t_het_direction_1d = np.ones(len(self.af))
+        t_het_direction_1d[0:half_af] = -1
 
-        f_t_af = self.skew - np.abs(self.skew - self.afexp)
-        t_af = np.multiply(self.afexp, np.expand_dims(self.n_depth, 1))
+        for batch_start in range(0, self.number_of_sites, batch_size):
+            batch_end = min(batch_start + batch_size, self.number_of_sites)
+            sl = slice(batch_start, batch_end)
+            n = batch_end - batch_start
 
-        psi_t_af = self.skew - f_t_af
-        psi_t_af = np.multiply(psi_t_af, t_het_direction)
-        for TiN_idx, TiN in enumerate(self.TiN_range):
-            n_ac_given_tin = np.multiply(t_af, np.expand_dims(self.CN_ratio[:, TiN_idx], 1))
-            exp_f = self.skew + np.multiply(psi_t_af, np.expand_dims(self.CN_ratio[:, TiN_idx], 1))
-            n_het_ac_given_tin = np.multiply(exp_f, self.n_depth[:, np.newaxis])
+            t_alt_b = self.t_alt_count[sl]
+            t_ref_b = self.t_ref_count[sl]
+            n_depth_b = self.n_depth[sl]
+            normal_f_b = self.normal_f[sl]
 
-            self.p_TiN_given_S[:, TiN_idx] += np.sum(
-                np.multiply(beta._cdf(np.expand_dims(self.normal_f[:] + .01, 1), n_ac_given_tin + 1,
-                                      self.n_depth[:, np.newaxis] - n_ac_given_tin + 1) -
-                            beta._cdf(np.expand_dims(self.normal_f[:], 1), n_ac_given_tin + 1,
-                                      self.n_depth[:, np.newaxis] - n_ac_given_tin + 1), t_af_w), axis=1)
-            self.p_TiN_given_het[:, TiN_idx] += np.sum(
-                np.multiply(beta._cdf(np.expand_dims(self.normal_f[:] + .01, 1), n_het_ac_given_tin + 1,
-                                      self.n_depth[:, np.newaxis] - n_het_ac_given_tin + 1) -
-                            beta._cdf(np.expand_dims(self.normal_f[:], 1), n_het_ac_given_tin + 1,
-                                      self.n_depth[:, np.newaxis] - n_het_ac_given_tin + 1), t_af_w), axis=1)
-        self.p_artifact = beta._cdf(self.normal_f + .01, self.t_alt_count + 1, self.t_ref_count + 1) - beta._cdf(
-            self.normal_f, self.t_alt_count + 1, self.t_ref_count + 1)
-        self.p_TiN_given_G = np.multiply(1 - self.p_artifact[:, np.newaxis], self.p_TiN_given_het) + np.multiply(
-            self.p_artifact[:, np.newaxis], 1 - self.p_TiN_given_het)
+            # [batch x 200] temporaries — freed at the end of each outer iteration
+            afexp = np.repeat(np.expand_dims(self.af, 1), n, axis=1).T
+            t_af_w = (beta._cdf(afexp, np.expand_dims(t_alt_b + 1, 1), np.expand_dims(t_ref_b + 1, 1)) -
+                      beta._cdf(afexp - 0.005, np.expand_dims(t_alt_b + 1, 1), np.expand_dims(t_ref_b + 1, 1)))
+            f_t_af = self.skew - np.abs(self.skew - afexp)
+            t_af = np.multiply(afexp, np.expand_dims(n_depth_b, 1))
+            psi_t_af = np.multiply(self.skew - f_t_af, t_het_direction_1d)
+
+            for TiN_idx, TiN in enumerate(self.TiN_range):
+                n_ac_given_tin = np.multiply(t_af, np.expand_dims(self.CN_ratio[sl, TiN_idx], 1))
+                exp_f = self.skew + np.multiply(psi_t_af, np.expand_dims(self.CN_ratio[sl, TiN_idx], 1))
+                n_het_ac_given_tin = np.multiply(exp_f, n_depth_b[:, np.newaxis])
+
+                self.p_TiN_given_S[sl, TiN_idx] += np.sum(
+                    np.multiply(beta._cdf(np.expand_dims(normal_f_b + .01, 1), n_ac_given_tin + 1,
+                                          n_depth_b[:, np.newaxis] - n_ac_given_tin + 1) -
+                                beta._cdf(np.expand_dims(normal_f_b, 1), n_ac_given_tin + 1,
+                                          n_depth_b[:, np.newaxis] - n_ac_given_tin + 1), t_af_w), axis=1)
+                self.p_TiN_given_het[sl, TiN_idx] += np.sum(
+                    np.multiply(beta._cdf(np.expand_dims(normal_f_b + .01, 1), n_het_ac_given_tin + 1,
+                                          n_depth_b[:, np.newaxis] - n_het_ac_given_tin + 1) -
+                                beta._cdf(np.expand_dims(normal_f_b, 1), n_het_ac_given_tin + 1,
+                                          n_depth_b[:, np.newaxis] - n_het_ac_given_tin + 1), t_af_w), axis=1)
+
+        self.p_artifact = (beta._cdf(self.normal_f + .01, self.t_alt_count + 1, self.t_ref_count + 1) -
+                           beta._cdf(self.normal_f, self.t_alt_count + 1, self.t_ref_count + 1))
+        self.p_TiN_given_G = (np.multiply(1 - self.p_artifact[:, np.newaxis], self.p_TiN_given_het) +
+                               np.multiply(self.p_artifact[:, np.newaxis], 1 - self.p_TiN_given_het))
+        del self.p_TiN_given_het  # only needed to compute p_TiN_given_G; free ~3.8 GB
 
     def expectation_of_z_given_TiN(self):
         # E step
