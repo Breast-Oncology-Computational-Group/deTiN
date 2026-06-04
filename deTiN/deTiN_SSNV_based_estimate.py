@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import numpy as np
 import pandas as pd
 from scipy.stats import beta
@@ -106,7 +107,7 @@ class model:
             n_depth_b = self.n_depth[sl]
             normal_f_b = self.normal_f[sl]
 
-            # [batch x 200] temporaries — local to this thread, freed when the call returns
+            # [batch x 200] temporaries - local to this thread, freed when the call returns
             afexp = np.repeat(np.expand_dims(self.af, 1), n, axis=1).T
             t_af_w = (beta._cdf(afexp, np.expand_dims(t_alt_b + 1, 1), np.expand_dims(t_ref_b + 1, 1)) -
                       beta._cdf(afexp - 0.005, np.expand_dims(t_alt_b + 1, 1), np.expand_dims(t_ref_b + 1, 1)))
