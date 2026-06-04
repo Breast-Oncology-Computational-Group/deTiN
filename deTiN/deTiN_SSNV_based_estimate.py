@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy.stats import beta
+from concurrent.futures import ThreadPoolExecutor
 import deTiN_utilities as du
 
 np.seterr(all='ignore')
@@ -85,18 +86,17 @@ class model:
         # likelihood
         self.TiN_likelihood = np.zeros([resolution, 1])
 
-    def generate_conditional_ps(self, batch_size=50000):
+    def generate_conditional_ps(self, batch_size=50000, n_workers=None):
         # p(TiN|Somatic) and p(TiN|Germline)
         # Processed in batches over sites to avoid allocating [n_sites x 200] temporaries all at once.
-        # With WGS-scale inputs (~millions of sites) each such matrix is several GB; batching caps peak
-        # temporary memory at O(batch_size x 200) while the stored p_TiN_given_S/het matrices are
-        # written incrementally.
+        # Batches are run in parallel threads (n_workers=None uses all available cores). scipy._cdf
+        # releases the GIL during computation, so threads genuinely run concurrently. Each batch
+        # writes to a disjoint row-slice of p_TiN_given_S/het so there are no write conflicts.
         half_af = np.int(np.round(np.true_divide(len(self.af), 2)))
-        # t_het_direction is identical for every site; use a 1-D vector and rely on broadcasting.
         t_het_direction_1d = np.ones(len(self.af))
         t_het_direction_1d[0:half_af] = -1
 
-        for batch_start in range(0, self.number_of_sites, batch_size):
+        def process_batch(batch_start):
             batch_end = min(batch_start + batch_size, self.number_of_sites)
             sl = slice(batch_start, batch_end)
             n = batch_end - batch_start
@@ -106,7 +106,7 @@ class model:
             n_depth_b = self.n_depth[sl]
             normal_f_b = self.normal_f[sl]
 
-            # [batch x 200] temporaries — freed at the end of each outer iteration
+            # [batch x 200] temporaries — local to this thread, freed when the call returns
             afexp = np.repeat(np.expand_dims(self.af, 1), n, axis=1).T
             t_af_w = (beta._cdf(afexp, np.expand_dims(t_alt_b + 1, 1), np.expand_dims(t_ref_b + 1, 1)) -
                       beta._cdf(afexp - 0.005, np.expand_dims(t_alt_b + 1, 1), np.expand_dims(t_ref_b + 1, 1)))
@@ -119,16 +119,23 @@ class model:
                 exp_f = self.skew + np.multiply(psi_t_af, np.expand_dims(self.CN_ratio[sl, TiN_idx], 1))
                 n_het_ac_given_tin = np.multiply(exp_f, n_depth_b[:, np.newaxis])
 
-                self.p_TiN_given_S[sl, TiN_idx] += np.sum(
+                self.p_TiN_given_S[sl, TiN_idx] = np.sum(
                     np.multiply(beta._cdf(np.expand_dims(normal_f_b + .01, 1), n_ac_given_tin + 1,
                                           n_depth_b[:, np.newaxis] - n_ac_given_tin + 1) -
                                 beta._cdf(np.expand_dims(normal_f_b, 1), n_ac_given_tin + 1,
                                           n_depth_b[:, np.newaxis] - n_ac_given_tin + 1), t_af_w), axis=1)
-                self.p_TiN_given_het[sl, TiN_idx] += np.sum(
+                self.p_TiN_given_het[sl, TiN_idx] = np.sum(
                     np.multiply(beta._cdf(np.expand_dims(normal_f_b + .01, 1), n_het_ac_given_tin + 1,
                                           n_depth_b[:, np.newaxis] - n_het_ac_given_tin + 1) -
                                 beta._cdf(np.expand_dims(normal_f_b, 1), n_het_ac_given_tin + 1,
                                           n_depth_b[:, np.newaxis] - n_het_ac_given_tin + 1), t_af_w), axis=1)
+
+        batch_starts = list(range(0, self.number_of_sites, batch_size))
+        print('processing {} site batches across {} workers'.format(len(batch_starts), n_workers or 'all available'))
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = [pool.submit(process_batch, b) for b in batch_starts]
+            for f in futures:
+                f.result()  # re-raises any exception from the worker
 
         self.p_artifact = (beta._cdf(self.normal_f + .01, self.t_alt_count + 1, self.t_ref_count + 1) -
                            beta._cdf(self.normal_f, self.t_alt_count + 1, self.t_ref_count + 1))
@@ -149,10 +156,10 @@ class model:
                                                     np.ma.log(self.p_TiN_given_G[self.candidate_sites, :])), axis=0)
         self.TiN = np.argmax(self.TiN_likelihood)
 
-    def perform_inference(self):
+    def perform_inference(self, n_workers=None):
         # perform EM procedure over
         print('pre-processing SSNV data')
-        self.generate_conditional_ps()
+        self.generate_conditional_ps(n_workers=n_workers)
         TiN_last = []
         iteration = 0
         print('initialized TiN to 0')

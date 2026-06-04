@@ -86,6 +86,11 @@ class input:
         except AttributeError:
             self.aSCNA_variance_threshold = 'NA'
 
+        try:
+            self.n_workers = int(args.n_workers) if args.n_workers is not None else None
+        except AttributeError:
+            self.n_workers = None
+
         # related to inputs from class functions
         self.call_stats_table = []
         self.seg_table = []
@@ -400,7 +405,7 @@ class output:
         if self.input.indel_file != 'None':
             if self.input.indel_table.isnull().values.sum() == 0:
                 indel_model = dssnv.model(self.input.indel_table, self.input.mutation_prior, self.input.resolution)
-                indel_model.generate_conditional_ps()
+                indel_model.generate_conditional_ps(n_workers=self.input.n_workers)
                 self.indels = self.input.indel_table
                 numerator = indel_model.p_somatic * np.expand_dims(indel_model.p_TiN_given_S[:, self.TiN_int], 1)
                 denominator = numerator + np.array(
@@ -496,6 +501,10 @@ def main():
                         , required=False, default='NA')
     parser.add_argument('--only_ascnas',
                         help='only use ascna data for TiN estimation',required=False, action='store_true')
+    parser.add_argument('--n_workers',
+                        help='number of parallel threads for SSNV likelihood computation. '
+                             'Default: use all available cores.',
+                        required=False, default=None, type=int)
     args = parser.parse_args()
     if args.cn_data_path == 'NULL' and args.mutation_data_path == 'NULL':
         print('One of CN data or SSNV data are required.')
@@ -509,7 +518,7 @@ def main():
 
         ssnv_based_model = dssnv.model(di.candidates, di.mutation_prior, di.resolution, di.SSNV_af_threshold,
                                        di.coverage_threshold, di.CancerHotSpotsBED, skew = di.skew)
-        ssnv_based_model.perform_inference()
+        ssnv_based_model.perform_inference(n_workers=di.n_workers)
         ascna_based_model = dascna.model(di.seg_table, di.het_table, di.resolution)
         ascna_based_model.TiN = np.nan
 
@@ -546,7 +555,7 @@ def main():
         # generate SSNV based model using candidate sites
         ssnv_based_model = dssnv.model(di.candidates, di.mutation_prior, di.resolution, di.SSNV_af_threshold,
                                    di.coverage_threshold, di.CancerHotSpotsBED)
-        ssnv_based_model.perform_inference()
+        ssnv_based_model.perform_inference(n_workers=di.n_workers)
         if di.only_ascnas == True:
             ssnv_based_model.TiN = np.nan
             print('Only using aSCNA data')
